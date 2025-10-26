@@ -22,7 +22,7 @@ import argparse
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from cse599o_basics.optimizer import AdamW
+from cse599o_basics import AdamW
 from tests.common import ToyModel
 
 # Any necessary helper functions can be defined here.
@@ -30,17 +30,67 @@ from tests.common import ToyModel
 # You can change the function and variable names as needed.
 def run_naive_ddp_worker(rank, world_size, data, num_steps, result_queue):
     """Run one DDP worker process."""
-    # TODO
-    pass
+    def setup(rank, world_size):
+        import os
+        os.environ["MASTER_ADDR"] = "localhost"
+        os.environ["MASTER_PORT"] = "29500"
+
+        dist.init_process_group("nccl", rank=rank, world_size=world_size)
+        torch.cuda.set_device(rank)
+    
+    setup(rank, world_size)
+    model = ToyModel().to(f"cuda:{rank}")
+    batch_size = data.size(0) // world_size
+    data_chunk = data[rank * batch_size:(rank + 1) * batch_size]
+    
+    optimizer = AdamW(
+        model.parameters(),
+        lr=1e-3,
+        weight_decay=1e-2,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+    )
+    
+    for _ in range(num_steps):
+        optimizer.zero_grad()
+        
+        outputs = model(data_chunk.to(f"cuda:{rank}"))
+        loss = outputs.sum()
+        loss.backward()
+        
+        # Naive all-reduce of gradients
+        for param in model.parameters():
+            if param.grad is not None:
+                dist.all_reduce(param.grad.data, op=dist.ReduceOp.SUM)
+                param.grad.data /= world_size
+        
+        optimizer.step()
+    
     if rank == 0:
-        # TODO: Collect and return the model state from rank 0
-        result_queue.put({})  # Replace with actual model state
+        result_queue.put({name: param.detach().clone() for name, param in model.state_dict().items()})
 
 # You can change the function and variable names as needed.
 def run_baseline(data, num_steps):
     """Run single-process baseline for comparison."""
-    # TODO
-    return {}  # Replace with actual model state
+    model = ToyModel()
+    
+    optimizer = AdamW(
+        model.parameters(),
+        lr=1e-3,
+        weight_decay=1e-2,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+    )
+    
+    for _ in range(num_steps):
+        optimizer.zero_grad()
+        
+        outputs = model(data)
+        loss = outputs.sum()
+        loss.backward()
+        optimizer.step()
+    
+    return {name: param.detach().clone() for name, param in model.state_dict().items()}
 
 # You can change the function and variable names as needed.
 def verify_naive_ddp():
