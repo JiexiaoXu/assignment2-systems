@@ -22,10 +22,18 @@ import argparse
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from cse599o_basics import AdamW
+from cse599o_basics.optimizer import AdamW
 from tests.common import ToyModel
+import numpy as np
+import random
 
 # Any necessary helper functions can be defined here.
+def set_seed(seed):
+    """Sets the seed for reproducibility."""
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed) # for all GPUs
+    np.random.seed(seed)
+    random.seed(seed)
 
 # You can change the function and variable names as needed.
 def run_naive_ddp_worker(rank, world_size, data, num_steps, result_queue):
@@ -37,8 +45,14 @@ def run_naive_ddp_worker(rank, world_size, data, num_steps, result_queue):
 
         dist.init_process_group("nccl", rank=rank, world_size=world_size)
         torch.cuda.set_device(rank)
-    
+
+    def cleanup():
+        dist.barrier()
+        dist.destroy_process_group()
+
     setup(rank, world_size)
+    set_seed(42)
+
     model = ToyModel().to(f"cuda:{rank}")
     batch_size = data.size(0) // world_size
     data_chunk = data[rank * batch_size:(rank + 1) * batch_size]
@@ -66,13 +80,23 @@ def run_naive_ddp_worker(rank, world_size, data, num_steps, result_queue):
         
         optimizer.step()
     
+    # Only one device return the data
     if rank == 0:
-        result_queue.put({name: param.detach().clone() for name, param in model.state_dict().items()})
+        ddp_state_cpu = {
+            name: param.detach().cpu().clone() 
+            for name, param in model.state_dict().items()
+        }
+        result_queue.put(ddp_state_cpu)
+
+    cleanup()
 
 # You can change the function and variable names as needed.
 def run_baseline(data, num_steps):
     """Run single-process baseline for comparison."""
-    model = ToyModel()
+    set_seed(42)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = ToyModel().to(device)
+    data = data.to(device)
     
     optimizer = AdamW(
         model.parameters(),
@@ -89,15 +113,16 @@ def run_baseline(data, num_steps):
         loss = outputs.sum()
         loss.backward()
         optimizer.step()
-    
-    return {name: param.detach().clone() for name, param in model.state_dict().items()}
+
+    return {name: param.detach().cpu().clone() for name, param in model.state_dict().items()}
 
 # You can change the function and variable names as needed.
 def verify_naive_ddp():
     """Benchmark and verify naive DDP."""
     world_size = 2
     num_steps = 5
-    data = torch.randn(10, 5)
+    data = torch.randn(10, 10)
+    assert data.size(0) % world_size == 0
 
     # Run baseline
     no_ddp_state = run_baseline(data, num_steps)
