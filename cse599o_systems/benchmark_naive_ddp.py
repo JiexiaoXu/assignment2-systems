@@ -23,6 +23,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from cse599o_basics.optimizer import AdamW
+from cse599o_basics.transformer_lm import TransformerLM
 from tests.common import ToyModel
 import numpy as np
 import random
@@ -34,6 +35,97 @@ def set_seed(seed):
     torch.cuda.manual_seed_all(seed) # for all GPUs
     np.random.seed(seed)
     random.seed(seed)
+
+def run_transformer_ddp_worker(rank, world_size, data, num_steps, result_queue):
+    """Run one DDP worker process."""
+    def setup(rank, world_size):
+        import os
+        os.environ["MASTER_ADDR"] = "localhost"
+        os.environ["MASTER_PORT"] = "29500"
+
+        dist.init_process_group("nccl", rank=rank, world_size=world_size)
+        torch.cuda.set_device(rank)
+
+    def cleanup():
+        dist.barrier()
+        dist.destroy_process_group()
+
+    setup(rank, world_size)
+    set_seed(42)
+
+    vocab_size = 50257
+    ctx_len = 20
+    d_model = 1280
+    dff = 5120
+    num_layers = 16
+    num_heads = 20
+    model = TransformerLM(
+        vocab_size=vocab_size,
+        context_length=ctx_len,
+        d_model=d_model,
+        dff=dff,
+        num_layers=num_layers,
+        num_heads=num_heads,
+        theta=10000,
+        device=f"cuda:{rank}"
+    )
+
+    optimizer = AdamW(
+        model.parameters(),
+        lr=1e-3,
+        weight_decay=1e-2,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+    )
+
+    batch_size = data.size(0) // world_size
+    data_chunk = data[rank * batch_size:(rank + 1) * batch_size]
+
+    itr_start = torch.cuda.Event(enable_timing=True)
+    itr_end = torch.cuda.Event(enable_timing=True)
+    itr_times = []
+
+    comm_start = torch.cuda.Event(enable_timing=True)
+    comm_end = torch.cuda.Event(enable_timing=True)
+    comm_times = []
+    
+    for _ in range(num_steps):
+        itr_start.record()
+        optimizer.zero_grad()
+        
+        outputs = model(data_chunk.to(f"cuda:{rank}"))
+        loss = outputs.mean()
+        loss.backward()
+        comm_time = 0
+
+        # Naive all-reduce of gradients
+        for param in model.parameters():
+            if param.grad is not None:
+                comm_start.record()
+                dist.all_reduce(param.grad.data, op=dist.ReduceOp.SUM)
+                comm_end.record()
+
+                torch.cuda.synchronize()
+                comm_time += comm_start.elapsed_time(comm_end)
+                
+                param.grad.data /= world_size
+
+        comm_times.append(comm_time)
+        itr_end.record()
+        torch.cuda.synchronize()
+        itr_times.append(itr_start.elapsed_time(itr_end))
+
+    # Only one device return the data
+    if rank == 0:
+        ddp_state_cpu = {
+            name: param.detach().cpu().clone() 
+            for name, param in model.state_dict().items()
+        }
+        result_queue.put(ddp_state_cpu)
+        print(f"Average iteration time per step: {np.mean(itr_times):.2f} ms")
+        print(f"Average communication time per step: {np.mean(comm_times):.2f} ms")
+
+    cleanup()
 
 # You can change the function and variable names as needed.
 def run_naive_ddp_worker(rank, world_size, data, num_steps, result_queue):
@@ -69,7 +161,7 @@ def run_naive_ddp_worker(rank, world_size, data, num_steps, result_queue):
         optimizer.zero_grad()
         
         outputs = model(data_chunk.to(f"cuda:{rank}"))
-        loss = outputs.sum()
+        loss = outputs.mean()
         loss.backward()
         
         # Naive all-reduce of gradients
@@ -110,7 +202,7 @@ def run_baseline(data, num_steps):
         optimizer.zero_grad()
         
         outputs = model(data)
-        loss = outputs.sum()
+        loss = outputs.mean()
         loss.backward()
         optimizer.step()
 
@@ -150,8 +242,28 @@ def verify_naive_ddp():
 # You can change the function and variable names as needed.  
 def timing_naive_ddp():
     """Timing benchmark for naive DDP with transformer model."""
-    # TODO
-    pass
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    world_size = 2
+    num_steps = 5
+
+    vocab_size = 50257
+    ctx_len = 20
+    batch_size = 8
+
+    data = torch.randint(0, vocab_size, (batch_size, ctx_len))
+
+    mp.set_start_method("spawn", force=True)
+    manager = mp.Manager()
+    result_queue = manager.Queue()
+
+    mp.spawn(
+        run_transformer_ddp_worker,
+        args=(world_size, data, num_steps, result_queue),
+        nprocs=world_size,
+        join=True,
+    )
+    print("Transformer DDP benchmark completed.")
+
 
 
 if __name__ == "__main__":
