@@ -51,7 +51,6 @@ def run_transformer_ddp_worker(rank, world_size, data, num_steps, result_queue):
         dist.destroy_process_group()
 
     setup(rank, world_size)
-    set_seed(42)
 
     vocab_size = 50257
     ctx_len = 20
@@ -263,7 +262,6 @@ def timing_naive_ddp():
         join=True,
     )
     print("Transformer DDP benchmark completed.")
-
 
 
 if __name__ == "__main__":
