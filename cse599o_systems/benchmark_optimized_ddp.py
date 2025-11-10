@@ -64,7 +64,10 @@ class BucketDDP(torch.nn.Module):
     def __init__(self, module: torch.nn.Module, bucket_mb: float):
         super(BucketDDP, self).__init__()
         self.module = module
-        self.bucket_mb = bucket_mb
+        self.bucket_bytes = bucket_mb * 1024 * 1024
+        self.in_bucket_params = []
+        self.in_bucket_size = 0
+
         for param in self.module.parameters():
             dist.broadcast(param.data, src=0)
             if param.requires_grad:
@@ -76,14 +79,41 @@ class BucketDDP(torch.nn.Module):
         return self.module(*inputs, **kwargs)
     
     def all_reduce_hook_fn(self, param):
+        param_size_bytes = param.grad.data.numel() * param.grad.data.element_size()
         param.grad.data.div_(dist.get_world_size())
-        handler = dist.all_reduce(param.grad.data, op=dist.ReduceOp.SUM, async_op=True)
-        self.all_reduce_handlers.append(handler)
+
+        self.in_bucket_params.append(param)
+        self.in_bucket_size += param_size_bytes
+
+        # Process the bucket if the current parameter exceeds the bucket size
+        if self.in_bucket_size > self.bucket_bytes:
+            self.process_bucket()
+
+    def process_bucket(self):
+        if not self.in_bucket_params:
+            return
+
+        bucket_grads = torch.cat([p.grad.data.view(-1) for p in self.in_bucket_params])
+        handler = dist.all_reduce(bucket_grads, op=dist.ReduceOp.SUM, async_op=True)
+        self.all_reduce_handlers.append((handler, self.in_bucket_params, bucket_grads))
+
+        self.in_bucket_params.clear()
+        self.in_bucket_size = 0
 
 
     def finish_gradient_synchronization(self):
-        for handler in self.all_reduce_handlers:
+        # process remaining grads
+        self.process_bucket()  
+
+        for handler, params, grads in self.all_reduce_handlers:
             handler.wait()
+            offset = 0
+
+            # reshape and copy the reduced grads
+            for param in params:
+                numel = param.grad.data.numel()
+                param.grad.data.copy_(grads[offset:offset + numel].view_as(param.grad.data))
+                offset += numel
 
         self.all_reduce_handlers.clear()
 
@@ -272,6 +302,9 @@ def run_indiv_worker_ddp(rank, world_size, data, iteration_times_p, comm_times_p
         loss = outputs.mean()
         loss.backward()
 
+    model.finish_gradient_synchronization() 
+    optimizer.zero_grad()
+
     model.train()
     itr_times = []
     itr_start = torch.cuda.Event(enable_timing=True)
@@ -318,6 +351,9 @@ def run_bucket_worker_ddp(rank, world_size, data, bucket_mb, iteration_times_p, 
         outputs = model(data_chunk)
         loss = outputs.mean()
         loss.backward()
+
+    model.finish_gradient_synchronization() 
+    optimizer.zero_grad()
 
     model.train()
     itr_times = []
