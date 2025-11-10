@@ -34,6 +34,58 @@ VOCAB_SIZE = 50257
 CTX_LEN = 20
 
 # Any necessary helper functions can be defined here.
+class DDP(torch.nn.Module):
+    def __init__(self, module: torch.nn.Module):
+        super(DDP, self).__init__()
+        self.module = module
+        for param in self.module.parameters():
+            dist.broadcast(param.data, src=0)
+            if param.requires_grad:
+                param.register_post_accumulate_grad_hook(self.all_reduce_hook_fn)
+
+        self.all_reduce_handlers = []
+
+    def forward(self, *inputs, **kwargs):
+        return self.module(*inputs, **kwargs)
+    
+    def all_reduce_hook_fn(self, param):
+        param.grad.data.div_(dist.get_world_size())
+        handler = dist.all_reduce(param.grad.data, op=dist.ReduceOp.SUM, async_op=True)
+        self.all_reduce_handlers.append(handler)
+
+
+    def finish_gradient_synchronization(self):
+        for handler in self.all_reduce_handlers:
+            handler.wait()
+
+        self.all_reduce_handlers.clear()
+
+class BucketDDP(torch.nn.Module):
+    def __init__(self, module: torch.nn.Module, bucket_mb: float):
+        super(BucketDDP, self).__init__()
+        self.module = module
+        self.bucket_mb = bucket_mb
+        for param in self.module.parameters():
+            dist.broadcast(param.data, src=0)
+            if param.requires_grad:
+                param.register_post_accumulate_grad_hook(self.all_reduce_hook_fn)
+
+        self.all_reduce_handlers = []
+
+    def forward(self, *inputs, **kwargs):
+        return self.module(*inputs, **kwargs)
+    
+    def all_reduce_hook_fn(self, param):
+        param.grad.data.div_(dist.get_world_size())
+        handler = dist.all_reduce(param.grad.data, op=dist.ReduceOp.SUM, async_op=True)
+        self.all_reduce_handlers.append(handler)
+
+
+    def finish_gradient_synchronization(self):
+        for handler in self.all_reduce_handlers:
+            handler.wait()
+
+        self.all_reduce_handlers.clear()
 
 # You can change the function and variable names as needed.
 def setup(rank, world_size):
@@ -204,6 +256,98 @@ def run_flat_worker_ddp(rank, world_size, data, iteration_times_p, comm_times_p)
     cleanup()
 
 
+def run_indiv_worker_ddp(rank, world_size, data, iteration_times_p, comm_times_p):
+    """A naive DDP training loop for reference."""
+    setup(rank, world_size)
+
+    model = DDP(get_model(rank))
+    optimizer = get_optimizer(model)
+    batch_size = data.size(0) // world_size
+    data_chunk = data[rank * batch_size:(rank + 1) * batch_size]
+    data_chunk = data_chunk.to(f"cuda:{rank}")
+    
+    model.eval()
+    for _ in range(NUM_WARMUP):
+        outputs = model(data_chunk)
+        loss = outputs.mean()
+        loss.backward()
+
+    model.train()
+    itr_times = []
+    itr_start = torch.cuda.Event(enable_timing=True)
+    itr_end = torch.cuda.Event(enable_timing=True)
+
+    comm_times = []
+    comm_start = torch.cuda.Event(enable_timing=True)
+    comm_end = torch.cuda.Event(enable_timing=True)
+
+    for _ in range(NUM_ITERS):
+        itr_start.record()
+        optimizer.zero_grad()
+
+        outputs = model(data_chunk)
+        loss = outputs.mean()
+        loss.backward()
+        model.finish_gradient_synchronization()
+        optimizer.step()
+
+        itr_end.record()
+        torch.cuda.synchronize()
+        itr_times.append(itr_start.elapsed_time(itr_end))
+
+    # Only one device return the data
+    if rank == 0:
+        iteration_times_p.extend(itr_times)
+        comm_times_p.extend(comm_times)
+
+    cleanup()
+
+
+def run_bucket_worker_ddp(rank, world_size, data, bucket_mb, iteration_times_p, comm_times_p):
+    """A naive DDP training loop for reference."""
+    setup(rank, world_size)
+
+    model = BucketDDP(get_model(rank), bucket_mb)
+    optimizer = get_optimizer(model)
+    batch_size = data.size(0) // world_size
+    data_chunk = data[rank * batch_size:(rank + 1) * batch_size]
+    data_chunk = data_chunk.to(f"cuda:{rank}")
+    
+    model.eval()
+    for _ in range(NUM_WARMUP):
+        outputs = model(data_chunk)
+        loss = outputs.mean()
+        loss.backward()
+
+    model.train()
+    itr_times = []
+    itr_start = torch.cuda.Event(enable_timing=True)
+    itr_end = torch.cuda.Event(enable_timing=True)
+
+    comm_times = []
+    comm_start = torch.cuda.Event(enable_timing=True)
+    comm_end = torch.cuda.Event(enable_timing=True)
+
+    for _ in range(NUM_ITERS):
+        itr_start.record()
+        optimizer.zero_grad()
+
+        outputs = model(data_chunk)
+        loss = outputs.mean()
+        loss.backward()
+        model.finish_gradient_synchronization()
+        optimizer.step()
+
+        itr_end.record()
+        torch.cuda.synchronize()
+        itr_times.append(itr_start.elapsed_time(itr_end))
+
+    # Only one device return the data
+    if rank == 0:
+        iteration_times_p.extend(itr_times)
+        comm_times_p.extend(comm_times)
+
+    cleanup()
 
 # ============================================================
 # (0) Naive DDP
@@ -254,20 +398,46 @@ def run_flat(world_size, data, iteration_times, comm_times):
 # (2) Individual DDP
 # ============================================================
 # You can change the function and variable names as needed.
-def run_individual(model, data, optimizer, num_iters, num_warmup, iteration_times, comm_times):
+def run_individual(world_size, data, iteration_times, comm_times):
     """All-reduce each parameter's gradient individually."""
-    # TODO:
-    pass
+    mp.set_start_method("spawn", force=True)
+    manager = mp.Manager()
+    itr_list = manager.list()
+    comm_list = manager.list()
+
+    mp.spawn(
+        run_indiv_worker_ddp,
+        args=(world_size, data, itr_list, comm_list),
+        nprocs=world_size,
+        join=True,
+    )
+
+    iteration_times.extend(list(itr_list))
+    comm_times.extend(list(comm_list))
+    print("Transformer DDP benchmark individual completed.")
 
 
 # ============================================================
 # (3) Bucketed DDP
 # ============================================================
 # You can change the function and variable names as needed.
-def run_bucketed(model, data, optimizer, num_iters, num_warmup, iteration_times, comm_times, bucket_mb):
+def run_bucketed(world_size, data, bucket_mb, iteration_times, comm_times):
     """Group gradients into buckets and all-reduce each bucket."""
-    # TODO:
-    pass
+    mp.set_start_method("spawn", force=True)
+    manager = mp.Manager()
+    itr_list = manager.list()
+    comm_list = manager.list()
+
+    mp.spawn(
+        run_bucket_worker_ddp,
+        args=(world_size, data, bucket_mb, itr_list, comm_list),
+        nprocs=world_size,
+        join=True,
+    )
+
+    iteration_times.extend(list(itr_list))
+    comm_times.extend(list(comm_list))
+    print("Transformer DDP benchmark bucketed completed.")
 
 
 # ============================================================
