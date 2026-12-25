@@ -94,8 +94,9 @@ class BucketDDP(torch.nn.Module):
             return
 
         bucket_grads = torch.cat([p.grad.data.view(-1) for p in self.in_bucket_params])
+        bucket_params = list(self.in_bucket_params)
         handler = dist.all_reduce(bucket_grads, op=dist.ReduceOp.SUM, async_op=True)
-        self.all_reduce_handlers.append((handler, self.in_bucket_params, bucket_grads))
+        self.all_reduce_handlers.append((handler, bucket_params, bucket_grads))
 
         self.in_bucket_params.clear()
         self.in_bucket_size = 0
